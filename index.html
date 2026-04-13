@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI英文單字卡口說教練 App</title>
+  
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <script src="https://unpkg.com/@phosphor-icons/web"></script>
+  
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    @keyframes fadeInZoom {
+      0% { opacity: 0; transform: scale(0.95); }
+      100% { opacity: 1; transform: scale(1); }
+    }
+    .animate-fade-in-zoom {
+      animation: fadeInZoom 0.25s ease-out forwards;
+    }
+    .perspective-1000 {
+      perspective: 1000px;
+    }
+    body {
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+  
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    // 讀取 LocalStorage 的輔助函數
+    const loadState = (key, defaultValue) => {
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved !== null) {
+          return JSON.parse(saved);
+        }
+      } catch (e) {
+        console.error("載入記憶失敗", e);
+      }
+      return defaultValue;
+    };
+
+    const App = () => {
+      // 使用 loadState 初始化狀態，達到關閉瀏覽器後重開也能延續進度的功能
+      const [cards, setCards] = useState(() => loadState('srs_cards', []));               
+      const [reviewQueue, setReviewQueue] = useState(() => loadState('srs_reviewQueue', []));   
+      const [isFlipped, setIsFlipped] = useState(false);
+      const [fileName, setFileName] = useState(() => {
+        try { return localStorage.getItem('srs_fileName') || ''; } catch(e) { return ''; }
+      });
+      const [stats, setStats] = useState(() => loadState('srs_stats', { 重來: 0, 隨機: 0, 複習: 0, 通過: 0 })); 
+      const [showInfo, setShowInfo] = useState(false); 
+      
+      // 語音辨識相關狀態
+      const [isRecording, setIsRecording] = useState(false);
+      const [recognizedText, setRecognizedText] = useState("");
+      const [pronunciationScore, setPronunciationScore] = useState(null); 
+      const [hasSemanticError, setHasSemanticError] = useState(false); 
+      
+      // 紀錄逐字比對狀態與評語
+      const [spokenDetails, setSpokenDetails] = useState([]);
+      const [feedbackMsg, setFeedbackMsg] = useState({ text: "", color: "" });
+
+      const fileInputRef = useRef(null);
+
+      // 監聽狀態變化，隨時將最新進度備份至瀏覽器的 LocalStorage 中
+      useEffect(() => {
+        try {
+          if (cards.length > 0) {
+            localStorage.setItem('srs_cards', JSON.stringify(cards));
+            localStorage.setItem('srs_reviewQueue', JSON.stringify(reviewQueue));
+            localStorage.setItem('srs_stats', JSON.stringify(stats));
+            localStorage.setItem('srs_fileName', fileName);
+          }
+        } catch (e) {
+          console.error("儲存記憶失敗", e);
+        }
+      }, [cards, reviewQueue, stats, fileName]);
+
+      // 解析 CSV 內容
+      const parseCSV = (csvText) => {
+        const rows = [];
+        let row = [];
+        let currentString = '';
+        let inQuotes = false;
+
+        for (let i = 0; i < csvText.length; i++) {
+          const char = csvText[i];
+          const nextChar = csvText[i + 1];
+
+          if (char === '"' && inQuotes && nextChar === '"') {
+            currentString += '"';
+            i++; 
+          } else if (char === '"') {
+            inQuotes = !inQuotes;
+          } else if (char === ',' && !inQuotes) {
+            row.push(currentString);
+            currentString = '';
+          } else if ((char === '\n' || char === '\r') && !inQuotes) {
+            if (char === '\r' && nextChar === '\n') i++; 
+            row.push(currentString);
+            if (row.length >= 2) rows.push(row);
+            row = [];
+            currentString = '';
+          } else {
+            currentString += char;
+          }
+        }
+        if (currentString || row.length > 0) {
+          row.push(currentString);
+          if (row.length >= 2) rows.push(row);
+        }
+        
+        return rows.filter(r => r[0] && r[0].trim() !== '').map(row => {
+          const frontText = row[0].trim();
+          const backText = row[1] ? row[1].trim() : '';
+          
+          const lines = backText.split(/\r?\n/).filter(line => line.trim() !== '');
+          let exampleEng = "";
+          let currentSection = "";
+          const processedLines = [];
+
+          for (let j = 0; j < lines.length; j++) {
+            const line = lines[j].trim();
+            
+            if (/^【.*】$/.test(line)) {
+              currentSection = line;
+              continue; 
+            }
+
+            let isExample = currentSection.includes('例句');
+            if (isExample && !exampleEng) {
+              exampleEng = line.split(/[\(（]/)[0].trim();
+            }
+
+            processedLines.push({ text: line, isExample });
+          }
+
+          return {
+            front: frontText,
+            backLines: processedLines,
+            exampleEng: exampleEng
+          };
+        });
+      };
+
+      const handleFileUpload = (event) => {
+        const file = event.target.files[0];
+        if (file) {
+          setFileName(file.name);
+          const reader = new FileReader();
+          reader.onload = (e) => {
+            const text = e.target.result;
+            const parsedCards = parseCSV(text);
+            if (parsedCards.length > 0) {
+              setCards(parsedCards);
+              setReviewQueue([...parsedCards]); 
+              setStats({ 重來: 0, 隨機: 0, 複習: 0, 通過: 0 }); 
+              setIsFlipped(false);
+              setRecognizedText("");
+              setPronunciationScore(null); 
+              setHasSemanticError(false); 
+              setSpokenDetails([]); 
+              setFeedbackMsg({ text: "", color: "" });
+            } else {
+              alert('無法解析 CSV 檔案，請確認格式是否正確。');
+            }
+          };
+          reader.readAsText(file);
+        }
+        event.target.value = null;
+      };
+
+      const restartPractice = () => {
+        setReviewQueue([...cards]);
+        setStats({ 重來: 0, 隨機: 0, 複習: 0, 通過: 0 });
+        setIsFlipped(false);
+        setRecognizedText("");
+        setPronunciationScore(null);
+        setHasSemanticError(false);
+        setSpokenDetails([]);
+        setFeedbackMsg({ text: "", color: "" });
+      };
+
+      // 語音朗讀功能
+      const speak = useCallback((text) => {
+        if (!text || !window.speechSynthesis) return;
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'en-US'; 
+        utterance.rate = 0.9;     
+        window.speechSynthesis.speak(utterance);
+      }, []);
+
+      const playCurrentAudio = useCallback(() => {
+        if (reviewQueue.length === 0) return;
+        const currentCard = reviewQueue[0];
+        
+        if (!isFlipped) {
+          speak(currentCard.front);
+        } else if (currentCard.exampleEng) {
+          speak(currentCard.exampleEng);
+        }
+      }, [reviewQueue, isFlipped, speak]);
+
+      // 語音辨識與評分功能 (Web Speech API)
+      const startRecording = useCallback((e, targetSentence) => {
+        e.stopPropagation();
+        
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+          alert("您的瀏覽器目前不支援語音辨識功能，建議使用 Google Chrome。");
+          return;
+        }
+
+        const recognition = new SpeechRecognition();
+        recognition.lang = 'en-US';
+        recognition.interimResults = false;
+        recognition.maxAlternatives = 1;
+
+        recognition.onstart = () => {
+          setIsRecording(true);
+          setRecognizedText(""); 
+          setPronunciationScore(null); 
+          setHasSemanticError(false); 
+          setSpokenDetails([]);
+          setFeedbackMsg({ text: "", color: "" });
+        };
+
+        recognition.onresult = (event) => {
+          const transcript = event.results[0][0].transcript;
+          setRecognizedText(transcript);
+
+          // Levenshtein Distance (編輯距離) 評分邏輯
+          if (targetSentence) {
+            const cleanText = (text) => text.replace(/[.,?!;:()[\]{}"]/g, "").toLowerCase().split(/\s+/).filter(w => w.length > 0);
+            
+            const targetWords = cleanText(targetSentence);
+            const spokenWords = cleanText(transcript);
+
+            const negativeWords = new Set(["not", "no", "never", "none", "nobody", "nothing", "nowhere", "cannot", "don't", "dont", "doesn't", "doesnt", "didn't", "didnt", "can't", "cant", "couldn't", "couldnt", "won't", "wont", "wouldn't", "wouldnt", "isn't", "isnt", "aren't", "arent", "wasn't", "wasnt", "weren't", "werent", "hasn't", "hasnt", "haven't", "havent", "hadn't", "hadnt", "shouldn't", "shouldnt", "mustn't", "mustnt", "ain't", "aint"]);
+
+            if (targetWords.length > 0) {
+              const n = targetWords.length;
+              const m = spokenWords.length;
+              
+              const getCharLevenshteinDistance = (s1, s2) => {
+                const len1 = s1.length, len2 = s2.length;
+                const d = Array.from({length: len1 + 1}, () => Array(len2 + 1).fill(0));
+                for(let i = 0; i <= len1; i++) d[i][0] = i;
+                for(let j = 0; j <= len2; j++) d[0][j] = j;
+                for(let i = 1; i <= len1; i++) {
+                  for(let j = 1; j <= len2; j++) {
+                    if (s1[i-1] === s2[j-1]) {
+                      d[i][j] = d[i-1][j-1];
+                    } else {
+                      d[i][j] = Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+1);
+                    }
+                  }
+                }
+                return d[len1][len2];
+              };
+
+              const dp = Array.from({ length: n + 1 }, () => Array(m + 1).fill(0));
+
+              for (let i = 0; i <= n; i++) dp[i][0] = i;
+              for (let j = 0; j <= m; j++) dp[0][j] = j;
+
+              for (let i = 1; i <= n; i++) {
+                for (let j = 1; j <= m; j++) {
+                  if (targetWords[i - 1] === spokenWords[j - 1]) {
+                    dp[i][j] = dp[i - 1][j - 1]; 
+                  } else {
+                    const delCost = dp[i - 1][j] + 1; 
+                    const insCost = dp[i][j - 1] + 1; 
+                    
+                    const targetWord = targetWords[i - 1];
+                    const spokenWord = spokenWords[j - 1];
+                    const c隨機ist = getCharLevenshteinDistance(targetWord, spokenWord);
+                    
+                    const diffRatio = c隨機ist / Math.max(targetWord.length, spokenWord.length);
+                    const subCost = dp[i - 1][j - 1] + (diffRatio <= 0.3 ? 0.5 : 1);
+
+                    dp[i][j] = Math.min(delCost, insCost, subCost);
+                  }
+                }
+              }
+
+              const totalErrors = dp[n][m]; 
+              const penaltyPerError = 10 / n; 
+              let score = 10 - (totalErrors * penaltyPerError); 
+              
+              const targetNegatives = targetWords.filter(w => negativeWords.has(w)).length;
+              const spokenNegatives = spokenWords.filter(w => negativeWords.has(w)).length;
+              const isSemanticReversed = targetNegatives !== spokenNegatives;
+
+              if (isSemanticReversed) {
+                score -= 3.5;
+              }
+
+              if (score < 0) score = 0;
+              const finalScore = Number(score.toFixed(1));
+              setPronunciationScore(finalScore);
+              setHasSemanticError(isSemanticReversed);
+
+              let alignSpoken = [];
+              let i = n, j = m;
+              let minorCount = 0;
+              let majorCount = 0;
+
+              while (i > 0 || j > 0) {
+                if (i > 0 && j > 0 && targetWords[i - 1] === spokenWords[j - 1]) {
+                  alignSpoken.unshift({ word: spokenWords[j - 1], type: 'correct' });
+                  i--; j--;
+                } else {
+                  const delCost = i > 0 ? dp[i - 1][j] + 1 : Infinity;
+                  const insCost = j > 0 ? dp[i][j - 1] + 1 : Infinity;
+                  let subCost = Infinity;
+                  let isMinor = false;
+                  
+                  if (i > 0 && j > 0) {
+                    const tWord = targetWords[i - 1];
+                    const sWord = spokenWords[j - 1];
+                    const diffRatio = getCharLevenshteinDistance(tWord, sWord) / Math.max(tWord.length, sWord.length);
+                    isMinor = diffRatio <= 0.3;
+                    subCost = dp[i - 1][j - 1] + (isMinor ? 0.5 : 1);
+                  }
+
+                  const minCost = dp[i][j];
+                  
+                  if (i > 0 && j > 0 && Math.abs(minCost - subCost) < 0.001) {
+                    alignSpoken.unshift({ 
+                      word: spokenWords[j - 1], 
+                      type: isMinor ? 'minor_error' : 'major_error' 
+                    });
+                    if (isMinor) minorCount++; else majorCount++;
+                    i--; j--;
+                  } else if (j > 0 && Math.abs(minCost - insCost) < 0.001) {
+                    alignSpoken.unshift({ word: spokenWords[j - 1], type: 'extra' });
+                    majorCount++; 
+                    j--;
+                  } else if (i > 0 && Math.abs(minCost - delCost) < 0.001) {
+                    majorCount++; 
+                    i--;
+                  }
+                }
+              }
+              setSpokenDetails(alignSpoken);
+
+              let currentFeedback = { text: "", color: "" };
+              if (isSemanticReversed) {
+                currentFeedback = { text: "⚠️ 嚴重失誤：漏唸或多唸否定詞", color: "text-red-400" };
+              } else if (finalScore === 10) {
+                currentFeedback = { text: "🌟 Perfect! 發音非常清晰", color: "text-green-400" };
+              } else if (majorCount > 0) {
+                currentFeedback = { text: "❌ 需注意發音：偵測到明顯的錯字或漏字", color: "text-red-400" };
+              } else if (minorCount > 0) {
+                currentFeedback = { text: "💡 表現不錯：僅有少數單字發音小瑕疵", color: "text-orange-400" };
+              } else {
+                currentFeedback = { text: "📝 再試一次：發音有部分偏差", color: "text-yellow-400" };
+              }
+              setFeedbackMsg(currentFeedback);
+
+            } else {
+              setPronunciationScore(10);
+              setHasSemanticError(false);
+            }
+          }
+        };
+
+        recognition.onerror = (event) => {
+          console.error("語音辨識錯誤:", event.error);
+          setIsRecording(false);
+          // 增加麥克風權限被拒絕的提示
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            alert("麥克風存取被拒絕！\n\n由於瀏覽器的安全機制，如果您直接雙擊開啟本地端檔案 (網址列為 file:// 開頭)，系統可能每次都會詢問且無法正常授權。\n\n請在剛剛彈出的視窗選擇「允許」。若要一勞永逸，建議將此檔案放上網頁伺服器，或使用 VS Code 的 Live Server 擴充功能來開啟本網頁。");
+          }
+        };
+
+        recognition.onend = () => {
+          setIsRecording(false);
+        };
+
+        recognition.start();
+      }, []);
+
+      useEffect(() => {
+        if (reviewQueue.length > 0) {
+          playCurrentAudio();
+        }
+      }, [reviewQueue.length, isFlipped, playCurrentAudio]);
+
+      // SRS 處理邏輯
+      const processSRS = useCallback((action) => {
+        setStats(prev => ({ ...prev, [action]: prev[action] + 1 }));
+        setRecognizedText("");
+        setPronunciationScore(null);
+        setHasSemanticError(false);
+        setSpokenDetails([]);
+        setIsRecording(false);
+        
+        setReviewQueue(prevQueue => {
+          if (prevQueue.length === 0) return prevQueue;
+          const currentCard = prevQueue[0];
+          const newQueue = [...prevQueue.slice(1)]; 
+          
+          if (action === '重來') {
+            newQueue.splice(1, 0, currentCard);
+          } else if (action === '隨機') {
+            const mid = Math.floor(newQueue.length / 2);
+            newQueue.splice(mid, 0, currentCard);
+          } else if (action === '複習') {
+            newQueue.push(currentCard);
+          } 
+          return newQueue;
+        });
+        
+        setIsFlipped(false); 
+      }, []);
+
+      const handleSRSClick = (e, action) => {
+        e.stopPropagation(); 
+        processSRS(action);
+      };
+
+      const toggleFlip = useCallback(() => {
+        if (!isFlipped) {
+          setIsFlipped(true);
+          setRecognizedText("");
+          setPronunciationScore(null);
+          setHasSemanticError(false);
+          setSpokenDetails([]);
+        }
+      }, [isFlipped]);
+
+      // 快捷鍵監聽器
+      useEffect(() => {
+        const handleKeyDown = (e) => {
+          if (showInfo || reviewQueue.length === 0) return;
+
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            playCurrentAudio();
+          } else if (e.code === 'Space') {
+            e.preventDefault(); 
+            toggleFlip();
+          } else if (isFlipped) {
+            if (e.key === '1') {
+              e.preventDefault();
+              processSRS('重來');
+            } else if (e.key === '2') {
+              e.preventDefault();
+              processSRS('隨機');
+            } else if (e.key === '3') {
+              e.preventDefault();
+              processSRS('複習');
+            } else if (e.key === '4') {
+              e.preventDefault();
+              processSRS('通過');
+            }
+          }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+      }, [playCurrentAudio, isFlipped, reviewQueue.length, showInfo, processSRS, toggleFlip]);
+
+      // --- 渲染畫面 ---
+      if (cards.length === 0) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-6 text-slate-800">
+            <div className="bg-white p-10 rounded-2xl shadow-xl max-w-md w-full text-center border border-slate-100 relative">
+              <div className="w-20 h-20 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+                <i className="ph-fill ph-book-open text-[40px]"></i>
+              </div>
+              <h1 className="text-2xl font-bold mb-2 text-slate-800">AI英文單字卡口說教練</h1>
+              <p className="text-slate-500 mb-8">請匯入您的詞卡 CSV 檔案開始學習</p>
+              
+              <button 
+                onClick={() => fileInputRef.current?.click()}
+                className="flex items-center justify-center w-full bg-indigo-600 hover:bg-indigo-700 text-white py-4 px-6 rounded-xl font-medium transition-colors shadow-md hover:shadow-lg active:scale-95 duration-200"
+              >
+                <i className="ph-bold ph-upload-simple mr-2 text-[20px]"></i>
+                匯入 CSV 檔案
+              </button>
+              <input 
+                type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" 
+              />
+            </div>
+          </div>
+        );
+      }
+
+      if (reviewQueue.length === 0 && cards.length > 0) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-6 text-slate-800 animate-fade-in-zoom">
+            <div className="bg-white p-10 rounded-3xl shadow-xl max-w-md w-full text-center border border-slate-100">
+              <div className="w-24 h-24 bg-amber-100 text-amber-500 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+                <i className="ph-fill ph-trophy text-[48px]"></i>
+              </div>
+              <h1 className="text-3xl font-bold mb-2 text-slate-800 tracking-tight">完成練習！</h1>
+              <p className="text-slate-500 mb-8 font-medium">您已將所有單字標記為 通過</p>
+              
+              <div className="bg-slate-50 p-6 rounded-2xl mb-8 space-y-3 border border-slate-100 shadow-inner">
+                <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">本次練習統計</h3>
+                <div className="flex justify-between items-center text-sm font-medium">
+                  <span className="text-red-500 flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-red-500"></div>重來</span>
+                  <span className="text-slate-700">{stats.重來} 次</span>
+                </div>
+                <div className="flex justify-between items-center text-sm font-medium">
+                  <span className="text-orange-500 flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-orange-500"></div>隨機</span>
+                  <span className="text-slate-700">{stats.隨機} 次</span>
+                </div>
+                <div className="flex justify-between items-center text-sm font-medium">
+                  <span className="text-green-500 flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-green-500"></div>複習</span>
+                  <span className="text-slate-700">{stats.複習} 次</span>
+                </div>
+                <div className="flex justify-between items-center text-sm font-medium border-t border-slate-200 pt-3 mt-3">
+                  <span className="text-blue-500 flex items-center gap-2"><div className="w-2 h-2 rounded-full bg-blue-500"></div>通過</span>
+                  <span className="text-slate-700">{stats.通過} 次</span>
+                </div>
+              </div>
+
+              <div className="flex gap-4">
+                <button 
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 flex items-center justify-center bg-slate-100 hover:bg-slate-200 text-slate-700 py-4 px-4 rounded-xl font-medium transition-colors active:scale-95 duration-200"
+                >
+                  <i className="ph-bold ph-upload-simple mr-2 text-[18px]"></i> 匯入新檔
+                </button>
+                <button 
+                  onClick={restartPractice}
+                  className="flex-1 flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white py-4 px-4 rounded-xl font-medium transition-colors shadow-md hover:shadow-lg active:scale-95 duration-200"
+                >
+                  <i className="ph-bold ph-arrows-clockwise mr-2 text-[18px]"></i> 重新開始
+                </button>
+              </div>
+              <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+            </div>
+          </div>
+        );
+      }
+
+      const progressPercentage = ((cards.length - reviewQueue.length) / cards.length) * 100;
+      const currentCard = reviewQueue[0];
+
+      return (
+        <div className="min-h-screen flex flex-col items-center py-6 md:py-10 px-4 font-sans text-slate-800">
+          
+          {/* --- 頂部資訊列：一體化設計 --- */}
+          <div className="max-w-xl w-full flex items-center gap-2 md:gap-3 mb-6 px-1">
+            <span className="flex-shrink-0 text-sm md:text-base font-bold text-slate-600 font-mono tracking-tighter">
+              {reviewQueue.length} / {cards.length}
+            </span>
+            <div className="flex-shrink-0 flex items-center gap-1">
+              <span className="text-red-500 bg-red-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="重來">{stats.重來}</span>
+              <span className="text-orange-500 bg-orange-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="隨機">{stats.隨機}</span>
+              <span className="text-green-600 bg-green-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="複習">{stats.複習}</span>
+              <span className="text-blue-500 bg-blue-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="通過">{stats.通過}</span>
+            </div>
+            <div className="flex-1 bg-slate-200 rounded-full h-1.5 overflow-hidden shadow-inner min-w-[2rem]">
+              <div className="bg-indigo-500 h-full transition-all duration-500 ease-out" style={{ width: `${progressPercentage}%` }}></div>
+            </div>
+            <div className="flex-shrink-0 flex items-center gap-1.5">
+              <button onClick={() => fileInputRef.current?.click()} className="text-slate-400 hover:text-indigo-600 bg-white shadow-sm border border-slate-200 hover:border-indigo-300 transition-colors p-1.5 rounded-full flex items-center justify-center" title="重新匯入 CSV">
+                <i className="ph-bold ph-upload-simple text-[16px]"></i>
+              </button>
+              <button onClick={() => setShowInfo(true)} className="text-slate-400 hover:text-indigo-600 bg-white shadow-sm border border-slate-200 hover:border-indigo-300 transition-colors p-1.5 rounded-full flex items-center justify-center" title="說明與快捷鍵">
+                <i className="ph-bold ph-info text-[16px]"></i>
+              </button>
+            </div>
+          </div>
+          <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+
+          {/* --- 學習卡主體 --- */}
+          <div className="max-w-xl w-full perspective-1000 flex-1 flex flex-col relative">
+            <div onClick={toggleFlip} className={`relative w-full bg-white rounded-2xl md:rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-slate-100 min-h-[480px] max-h-[600px] transition-transform duration-300 hover:shadow-[0_8px_40px_rgb(0,0,0,0.12)] flex flex-col overflow-hidden group ${!isFlipped ? 'cursor-pointer' : ''}`}>
+              
+              {/* 正面 */}
+              {!isFlipped && (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 animate-fade-in-zoom relative">
+                  <div className="flex items-center justify-center gap-4">
+                    <h2 className="text-5xl md:text-6xl font-bold text-slate-800 tracking-tight text-center break-words">
+                      {currentCard.front}
+                    </h2>
+                    <button onClick={(e) => { e.stopPropagation(); playCurrentAudio(); }} className="p-3 text-indigo-500 hover:bg-indigo-50 rounded-full transition-colors active:scale-90 flex-shrink-0 flex items-center justify-center" title="朗讀 (Enter)">
+                      <i className="ph-fill ph-speaker-high text-[32px]"></i>
+                    </button>
+                  </div>
+                  <p className="absolute bottom-6 text-slate-400 text-xs md:text-sm tracking-widest uppercase flex items-center gap-2 opacity-60">
+                    <i className="ph-bold ph-arrow-counter-clockwise text-[14px]"></i> 點擊卡片 或按 <kbd className="px-1.5 py-0.5 bg-slate-100 rounded border border-slate-200 text-[10px] font-mono">Space</kbd> 顯示答案
+                  </p>
+                </div>
+              )}
+
+              {/* 背面 */}
+              {isFlipped && (
+                <div className="flex-1 flex flex-col bg-slate-800 text-slate-50 animate-fade-in-zoom h-full overflow-hidden">
+                  <div className="flex-1 p-4 md:p-6 flex flex-col overflow-hidden">
+                    <div className="space-y-1.5 overflow-y-auto pr-1 flex-1">
+                      {currentCard.backLines.map((lineObj, idx) => (
+                        <div key={idx} className={`${lineObj.isExample ? 'flex flex-col gap-1.5 mt-2 p-2 bg-slate-700/60 rounded-lg shadow-sm' : 'text-slate-200 text-sm md:text-base leading-snug px-1'}`}>
+                          {lineObj.isExample ? (
+                            <>
+                              <div className="flex items-start gap-1.5">
+                                <button onClick={(e) => { e.stopPropagation(); speak(currentCard.exampleEng); }} className="p-1 mt-0.5 flex-shrink-0 text-indigo-400 hover:text-indigo-300 hover:bg-slate-600 rounded-full transition-colors active:scale-90 flex items-center justify-center" title="朗讀例句 (Enter)">
+                                  <i className="ph-fill ph-speaker-high text-[18px]"></i>
+                                </button>
+                                <button onClick={(e) => startRecording(e, currentCard.exampleEng)} disabled={isRecording} className={`p-1 mt-0.5 flex-shrink-0 rounded-full transition-colors active:scale-90 flex items-center justify-center ${isRecording ? 'text-red-500 animate-pulse bg-slate-600' : 'text-green-400 hover:text-green-300 hover:bg-slate-600'}`} title="發音練習">
+                                  <i className="ph-fill ph-microphone text-[18px]"></i>
+                                </button>
+                                <p className="text-slate-50 text-sm md:text-base tracking-wide leading-snug pt-0.5">
+                                  {lineObj.text}
+                                </p>
+                              </div>
+                              
+                              {recognizedText && (
+                                <div className="mt-1 p-2.5 md:p-3 bg-slate-800/90 rounded-xl border border-slate-600/50 flex flex-col gap-2 shadow-[inset_0_2px_10px_rgba(0,0,0,0.2)] animate-fade-in-zoom">
+                                  <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="bg-slate-700/80 p-1.5 rounded-lg text-indigo-400">
+                                        <i className="ph-fill ph-robot text-[18px] block"></i>
+                                      </div>
+                                      <div className="flex flex-col justify-center">
+                                        <span className="text-[10px] text-slate-400 font-bold tracking-widest uppercase leading-tight mb-0.5">AI 發音診斷</span>
+                                        <span className={`text-xs md:text-sm font-bold leading-tight ${feedbackMsg.color}`}>{feedbackMsg.text}</span>
+                                      </div>
+                                    </div>
+                                    {pronunciationScore !== null && (
+                                      <div className={`text-2xl font-black tabular-nums tracking-tighter leading-none flex items-baseline ${pronunciationScore >= 8 ? 'text-green-400' : pronunciationScore >= 6 ? 'text-orange-400' : 'text-red-400'}`}>
+                                        {pronunciationScore}<span className="text-[10px] md:text-xs font-bold text-slate-500 ml-1">/ 10</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="flex items-start gap-2 pt-0.5">
+                                    <span className="text-[11px] text-slate-400 font-medium mt-1 flex items-center gap-1 flex-shrink-0">
+                                      <i className="ph-bold ph-waveform text-[12px]"></i> 軌跡：
+                                    </span>
+                                    <div className="flex flex-wrap gap-x-1.5 gap-y-1">
+                                      {spokenDetails.map((item, idx) => (
+                                        <span key={idx} className={`text-sm md:text-base font-medium tracking-wide transition-all ${item.type === 'correct' ? 'text-green-400' : item.type === 'minor_error' ? 'text-orange-400 underline decoration-dashed decoration-orange-400/60 underline-offset-4' : 'text-red-400 underline decoration-dashed decoration-red-400/60 underline-offset-4'}`}>
+                                          {item.word}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <p>{lineObj.text}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 底部 SRS 評價按鈕區 */}
+                  <div className="p-3 md:p-4 bg-slate-900 border-t border-slate-700/50 flex-shrink-0">
+                    <div className="grid grid-cols-4 gap-2 md:gap-3">
+                      <button onClick={(e) => handleSRSClick(e, '重來')} className="flex items-center justify-center py-3 md:py-4 rounded-xl bg-slate-800 text-red-400 hover:bg-red-500/10 hover:text-red-300 border border-slate-700 hover:border-red-500/30 transition-all active:scale-95 group/btn">
+                        <span className="font-bold text-sm md:text-base group-hover/btn:scale-110 transition-transform">重來</span>
+                      </button>
+                      <button onClick={(e) => handleSRSClick(e, '隨機')} className="flex items-center justify-center py-3 md:py-4 rounded-xl bg-slate-800 text-orange-400 hover:bg-orange-500/10 hover:text-orange-300 border border-slate-700 hover:border-orange-500/30 transition-all active:scale-95 group/btn">
+                        <span className="font-bold text-sm md:text-base group-hover/btn:scale-110 transition-transform">隨機</span>
+                      </button>
+                      <button onClick={(e) => handleSRSClick(e, '複習')} className="flex items-center justify-center py-3 md:py-4 rounded-xl bg-slate-800 text-green-400 hover:bg-green-500/10 hover:text-green-300 border border-slate-700 hover:border-green-500/30 transition-all active:scale-95 group/btn">
+                        <span className="font-bold text-sm md:text-base group-hover/btn:scale-110 transition-transform">複習</span>
+                      </button>
+                      <button onClick={(e) => handleSRSClick(e, '通過')} className="flex items-center justify-center py-3 md:py-4 rounded-xl bg-slate-800 text-blue-400 hover:bg-blue-500/10 hover:text-blue-300 border border-slate-700 hover:border-blue-500/30 transition-all active:scale-95 group/btn">
+                        <span className="font-bold text-sm md:text-base group-hover/btn:scale-110 transition-transform">通過</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 說明視窗 */}
+          {showInfo && (
+            <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-fade-in-zoom">
+                <div className="flex justify-between items-center p-5 border-b border-slate-100 bg-slate-50">
+                  <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                    <i className="ph-fill ph-info text-indigo-600 text-[20px]"></i>操作說明與快捷鍵
+                  </h3>
+                  <button onClick={() => setShowInfo(false)} className="text-slate-400 hover:text-slate-600 bg-white hover:bg-slate-100 p-1.5 rounded-full transition-colors border border-slate-200 flex items-center justify-center">
+                    <i className="ph-bold ph-x text-[18px]"></i>
+                  </button>
+                </div>
+                <div className="p-6 space-y-6">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">鍵盤快捷鍵</h4>
+                    <div className="grid grid-cols-2 gap-3 text-sm">
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-slate-700 px-2 py-1 rounded text-xs font-mono">Space</kbd> <span className="text-slate-600 font-medium">卡片翻面</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-slate-700 px-2 py-1 rounded text-xs font-mono">Enter</kbd> <span className="text-slate-600 font-medium">語音朗讀</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-red-600 px-2 py-1 rounded text-xs font-mono">1</kbd> <span className="text-red-500 font-medium">重來</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-orange-600 px-2 py-1 rounded text-xs font-mono">2</kbd> <span className="text-orange-500 font-medium">隨機</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-green-700 px-2 py-1 rounded text-xs font-mono">3</kbd> <span className="text-green-600 font-medium">複習</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-blue-600 px-2 py-1 rounded text-xs font-mono">4</kbd> <span className="text-blue-500 font-medium">通過</span></div>
+                    </div>
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">SRS 分類邏輯</h4>
+                    <ul className="space-y-3 text-sm text-slate-600 leading-relaxed">
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-red-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">重來 (重來):</strong> 忘記單字，排入剩餘卡片的 <span className="font-bold underline underline-offset-2">第 2 個</span> 位置立刻複習。</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-orange-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">隨機 (困難):</strong> 覺得吃力，排入剩餘卡片的 <span className="font-bold underline underline-offset-2">中間</span> 位置。</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-green-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">複習 (良好):</strong> 清楚記得，移至所有待複習卡片的 <span className="font-bold underline underline-offset-2">最末端</span>。</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-blue-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">通過 (簡單):</strong> 完全熟記，<span className="font-bold underline underline-offset-2">本次練習不再出現</span>。</p></li>
+                    </ul>
+                  </div>
+                </div>
+                <div className="p-4 border-t border-slate-100 bg-slate-50 text-center">
+                  <button onClick={() => setShowInfo(false)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-xl font-medium transition-colors w-full active:scale-95 shadow-sm">
+                    我知道了
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        </div>
+      );
+    };
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
